@@ -1,5 +1,6 @@
 //! Core `NextAgent` multi-layer `tinymind` execution loop (`L0`..`L6`) & programmatic [`ControlLoopHook`].
 
+mod circuit_state;
 pub mod memory;
 pub mod planning;
 use planning::{PlanningMode, PlanningTrace};
@@ -39,7 +40,9 @@ use crate::transport::{
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use spec_ai_neocortex::{Consolidation, Cortex, DEFAULT_GAIN, Episode, Event};
+use spec_ai_neocortex::{
+    Circuit, CircuitSnapshot, Consolidation, Cortex, DEFAULT_GAIN, Episode, Event,
+};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -283,6 +286,8 @@ pub struct AgentSessionSnapshot {
     memory: memory::IndexSnapshot,
     #[serde(default)]
     cortex: Cortex,
+    #[serde(default, with = "circuit_state")]
+    circuit: Option<CircuitSnapshot>,
 }
 
 async fn cancelled(flag: Option<&AtomicBool>) {
@@ -304,6 +309,7 @@ pub struct NextAgent {
     control: NeuralControlStack,
     memory: memory::SessionMemory,
     cortex: Cortex,
+    circuit: Option<Circuit>,
     history: Vec<ChatMessage>,
     history_epoch_start: usize,
     history_prefix_active: bool,
@@ -346,6 +352,7 @@ impl NextAgent {
         let session_id = format!("next-{}", uuid::Uuid::new_v4());
         Self {
             cortex: Cortex::default(),
+            circuit: None,
             memory: memory::SessionMemory::new(&session_id),
             session_id,
             workspace_root: workspace_root.into(),
@@ -381,6 +388,7 @@ impl NextAgent {
             control: self.control.snapshot(),
             memory: self.memory.snapshot(),
             cortex: self.cortex.clone(),
+            circuit: self.circuit.as_ref().map(Circuit::snapshot),
         }
     }
 
@@ -390,6 +398,11 @@ impl NextAgent {
         }
         self.session_id.clone_from(&state.session_id);
         self.cortex.clone_from(&state.cortex);
+        self.circuit = state.circuit.as_ref().and_then(|saved| {
+            Circuit::from_snapshot(saved)
+                .map_err(|e| tracing::warn!(%e, "Could not restore cortical state"))
+                .ok()
+        });
         self.memory = memory::SessionMemory::restore(
             &self.session_id,
             &state.memory,
@@ -733,6 +746,16 @@ impl NextAgent {
         let mut parse_retries = 0usize;
         let mut last_rejection = None;
         let mut episode = Episode::default();
+        // A frozen evaluation can evolve within a turn without modifying the session.
+        let mut transient = None;
+        if online && self.circuit.is_none() {
+            self.circuit = Some(Circuit::new()?);
+        } else if !is_worker && !online {
+            transient = Some(match self.circuit.as_ref() {
+                Some(saved) => Circuit::from_snapshot(&saved.snapshot())?,
+                None => Circuit::new()?,
+            });
+        }
         let mut trunc_retries = 0usize;
         let mut trace_for_l5: Vec<([f32; 16], StepRegime, [bool; L3_ARMS])> = Vec::new();
 
@@ -892,13 +915,20 @@ impl NextAgent {
                 .control
                 .l5
                 .advantage_logit_offsets_i8(current_macro_state, &mask.allowed);
-            let cortex = (!is_worker).then(|| {
+            let cortex = if let Some(circuit) = transient
+                .as_mut()
+                .or(self.circuit.as_mut())
+                .filter(|_| !is_worker)
+            {
                 let gain = self
                     .hook
                     .as_ref()
                     .map_or(DEFAULT_GAIN, |hook| hook.cortex_gain());
-                self.cortex.predict(&episode, gain)
-            });
+                let input = last_tool_output_vec.as_ref().unwrap_or(&control_vec);
+                Some(circuit.predict(&self.cortex, &episode, &input.f32_vec, gain)?)
+            } else {
+                None
+            };
             let inputs_28 = crate::layers::L3StepPolicy::stitch_inputs(&instant, &l2_state);
             let mut l3_out = self.control.l3.evaluate_with_cortex(
                 &inputs_28,
@@ -1225,6 +1255,12 @@ impl NextAgent {
                         ) => Event::Arguments,
                         _ => Event::Schema,
                     });
+                    if online
+                        && let (Some(circuit), Some(prediction)) =
+                            (&mut self.circuit, &mut l3_out.cortex)
+                    {
+                        prediction.update = Some(circuit.observe(episode.current()));
+                    }
                     // A repeated category gets one different recovery strategy.
                     let repeated = rejection.is_some() && rejection == last_rejection;
                     let exhausted =
@@ -1790,6 +1826,11 @@ impl NextAgent {
             } else {
                 Event::Other
             });
+            if online
+                && let (Some(circuit), Some(prediction)) = (&mut self.circuit, &mut l3_out.cortex)
+            {
+                prediction.update = Some(circuit.observe(episode.current()));
+            }
             let out_vec = self.embedder.embed(&combined_out);
             if post_edit_verify_failed || any_tool_err || any_check_failed {
                 latest_error_vec = Some(out_vec);

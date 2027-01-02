@@ -115,8 +115,41 @@ function neuralInspector() {
         }
       }
       if (policy.cortex) {
-        const cortex = layer('Neocortex · Repeat prediction', event === policy)
         const c = policy.cortex
+        const a = c.activity
+        if (a) {
+          const card = name => layer('Cortex · ' + name, event === policy)
+          const input = card('Sparse input')
+          add(input, 'div', `Tick ${a.tick} · ${a.steps} simulation steps · ${(a.elapsed_us/1000).toFixed(2)} ms elapsed`)
+          add(input, 'div', `${a.driven} driven cells · ${a.active} active columns · ${a.predicted} predicted`)
+          add(input, 'div', `Anomaly ${pct(a.anomaly)} · mean apical drive ${a.feedback.toFixed(3)}`)
+          const names = ['L4 input', 'L2/3 integration', 'L5 output']
+          const peak = Math.max(1, ...a.layers.flatMap(p => p.bins))
+          a.layers.forEach((p, i) => {
+            const pop = card(names[i])
+            add(pop, 'div', `${p.neurons} neurons · ${p.spikes} spikes · ${p.hz.toFixed(1)} Hz per neuron`)
+            heat(pop, 'Spikes', p.bins, peak)
+            add(pop, 'div', `Soma ${p.soma_mv.toFixed(1)} mV · apical ${p.apical_mv.toFixed(1)} mV`)
+            add(pop, 'div', 'Spike counts over this tick · final mean voltages', 'ni-note')
+          })
+          const plasticity = card('Plasticity')
+          add(plasticity, 'div', `${a.synapses} synapses · ${a.gaps} gap junctions`)
+          add(plasticity, 'div', `${a.strengthened} weight increases · ${a.weakened} decreases`)
+          add(plasticity, 'div', `Mean threshold ${a.mean_threshold.toFixed(2)} · ${a.retrograde} retrograde updates`)
+          add(plasticity, 'div', `${a.pruned} pruned · ${a.sprouted} sprouted`)
+          add(plasticity, 'div', `Dopamine ${a.dopamine.toFixed(3)} · K⁺ ${a.potassium_mm.toFixed(3)} mM`)
+          const decoder = card('L5 decoder')
+          if (!a.layers[2].spikes) add(decoder, 'div', 'No new L5 spikes · prior rates and bias only', 'ni-note')
+          bars(decoder, ['Failure', 'Success'], [a.failure_probability, 1-a.failure_probability])
+          add(decoder, 'div', `${a.training_examples} prior tool outcome${a.training_examples === 1 ? '' : 's'}`)
+          const learned = result?.decoderUpdate
+          if (learned) {
+            add(decoder, 'div', 'Observed ' + label(learned.outcome) + (learned.failed ? ' · failure' : ' · success'))
+            add(decoder, 'div', 'Failure score after training ' + pct(learned.probability_after))
+          }
+          add(decoder, 'div', a.attenuated ? 'Diagnosis adjustment halved' : 'No decoder adjustment', 'ni-note')
+        }
+        const cortex = layer('Neocortex · Repeat prediction', event === policy)
         add(cortex, 'div', label(c.previous) + ' → ' + label(c.current))
         add(cortex, 'div', `Connection strength ${c.permanence}/6 · ${c.connected ? 'Repeat predicted' : 'Below threshold'}`)
         add(cortex, 'div', `Diagnosis gain ${c.gain} · score adjustment +${c.offset}`)

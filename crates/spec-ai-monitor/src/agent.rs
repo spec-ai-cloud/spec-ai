@@ -836,6 +836,7 @@ impl ControlLoopHook for Progress {
     fn after_step(&self, frame: &spec_ai_next::StepControlFrame) {
         self.update(|turn| {
             turn.neural(json!({"kind":"Step end", "step": frame.step_index+1,
+                "decoderUpdate":frame.l3.cortex.and_then(|c|c.update),
                 "feedback":frame.l2_feedback, "after":frame.l2_after.latent_h_i8, "gatesChecked":frame.l4_traces.len(),
                 "weightDelta":frame.weight_delta_l2}));
             if let Some(s) = turn.spans.iter_mut().rev().find(|s| {

@@ -188,6 +188,25 @@ pub fn record_step_otel_metrics(frame: &StepControlFrame) {
     );
 
     if let Some(cortex) = frame.l3.cortex {
+        if let Some(activity) = cortex.activity {
+            record_histogram(
+                "neocortex.tick.ms",
+                activity.elapsed_us as f64 / 1000.0,
+                &[],
+            );
+            record_histogram(
+                "neocortex.decoder.failure",
+                activity.failure_probability.into(),
+                &[],
+            );
+            for (label, pop) in ["L4", "L2/3", "L5"].into_iter().zip(activity.layers) {
+                record_histogram(
+                    "neocortex.layer.hz",
+                    pop.hz.into(),
+                    &[KeyValue::new("layer", label)],
+                );
+            }
+        }
         record_histogram(
             "tinymind.next.cortex.diagnosis_offset",
             f64::from(cortex.offset),

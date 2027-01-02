@@ -42,6 +42,7 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 walkdir.workspace = true
 zstd.workspace = true
+base64 = "0.22"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process"] }
