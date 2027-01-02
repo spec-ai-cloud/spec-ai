@@ -1,0 +1,553 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_call:
+    inputs:
+      tag:
+        description: "Tag to release (e.g. v1.1.1)"
+        required: true
+        type: string
+      commit_sha:
+        description: "Commit SHA to build when staging a draft release before the tag is materialized"
+        required: false
+        type: string
+        default: ""
+      release_id:
+        description: "Draft GitHub Release ID created by release-please (optional)"
+        required: false
+        type: string
+        default: ""
+      skip_sdk:
+        description: "Skip Publish SDK (e.g. if already published for this version)"
+        required: false
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release (e.g. v1.1.1)"
+        required: true
+        type: string
+      commit_sha:
+        description: "Optional commit SHA to build (defaults to tag)"
+        required: false
+        type: string
+        default: ""
+      release_id:
+        description: "Optional draft GitHub Release ID"
+        required: false
+        type: string
+        default: ""
+      skip_sdk:
+        description: "Skip Publish SDK (e.g. if already published for this version)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || inputs.commit_sha || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  integration-tests:
+    name: Integration Tests
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/geoffsee/spec-ai-ci:latest
+    if: github.repository_owner == 'geoffsee'
+    env:
+      CARGO_HOME: /github/home/.cargo
+      CARGO_TERM_COLOR: always
+      RUSTC_WRAPPER: sccache
+      SCCACHE_DIR: /github/home/.cache/sccache
+      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+      SPEC_AI_NO_TELEMETRY: "1"
+      TAG_NAME: ${{ inputs.tag || github.ref_name }}
+      COMMIT_SHA: ${{ inputs.commit_sha }}
+      CHECKOUT_REF: ${{ inputs.commit_sha || inputs.tag || github.ref_name }}
+
+    steps:
+      - name: Validate tag and commit_sha consistency
+        if: inputs.commit_sha != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          resp_file=$(mktemp)
+          trap 'rm -f "$resp_file"' EXIT
+          ref_status=$(curl -sS -o "$resp_file" -w "%{http_code}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG_NAME}")
+          if [ "$ref_status" = "404" ]; then
+            echo "Tag ${TAG_NAME} does not exist yet (draft release); proceeding with commit_sha ${COMMIT_SHA}."
+          elif [ "$ref_status" = "200" ]; then
+            commit_status=$(curl -sS -o "$resp_file" -w "%{http_code}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/commits/refs/tags/${TAG_NAME}")
+            if [ "$commit_status" != "200" ]; then
+              echo "Error: failed to dereference tag ${TAG_NAME} commit (HTTP ${commit_status}):" >&2
+              cat "$resp_file" >&2
+              exit 1
+            fi
+            existing_sha=$(jq -er '.sha' "$resp_file")
+            if [ "$existing_sha" != "$COMMIT_SHA" ]; then
+              echo "Error: existing tag ${TAG_NAME} points to ${existing_sha}, conflicting with commit_sha ${COMMIT_SHA}." >&2
+              exit 1
+            fi
+            echo "Tag ${TAG_NAME} matches commit_sha ${COMMIT_SHA}."
+          else
+            echo "Error: failed to inspect tag ${TAG_NAME} (HTTP ${ref_status}):" >&2
+            cat "$resp_file" >&2
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+          persist-credentials: false
+
+      - name: Cache cargo registry, sccache, and target
+        uses: actions/cache@v6
+        with:
+          path: |
+            /github/home/.cargo/registry/index/
+            /github/home/.cargo/registry/cache/
+            /github/home/.cargo/git/db/
+            /github/home/.cache/sccache/
+            target/
+          key: test-linux-x86_64-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            test-linux-x86_64-
+            ci-test-linux-x86_64-
+
+      - name: Run integration tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --features integration-tests
+          sccache --show-stats
+
+  # Linux gnu release binaries are compiled inside rockylinux:9 (GLIBC 2.34) so
+  # they start on Debian 12, Ubuntu 22.04 LTS, and RHEL 9 / Rocky / Alma /
+  # Amazon Linux 2023. Building on the previous ghcr.io/geoffsee/spec-ai-ci
+  # image (or ubuntu-24.04-arm) linked GLIBC_2.38+ and failed on those distros
+  # (#150). A GLIBC <= 2.35 baseline (ubuntu:22.04) is not enough for glibc 2.34.
+  build-linux-x86_64:
+    name: Build Linux x86_64
+    runs-on: ubuntu-latest
+    needs: integration-tests
+    if: github.repository_owner == 'geoffsee'
+    env:
+      TAG_NAME: ${{ inputs.tag || github.ref_name }}
+      CHECKOUT_REF: ${{ inputs.commit_sha || inputs.tag || github.ref_name }}
+      MAX_GLIBC: "2.34"
+      BUILD_IMAGE: rockylinux:9
+      TARGET_TRIPLE: x86_64-unknown-linux-gnu
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+          persist-credentials: false
+
+      - name: Fetch spec-ai-cloud
+        uses: ./.github/actions/fetch-cloud
+        with:
+          token: ${{ secrets.SPEC_AI_CLOUD_TOKEN }}
+
+      - name: Cache portable Rocky Linux 9 Cargo build
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/release-rockylinux9-x86_64/cargo/bin/
+            ~/.cache/release-rockylinux9-x86_64/cargo/registry/index/
+            ~/.cache/release-rockylinux9-x86_64/cargo/registry/cache/
+            ~/.cache/release-rockylinux9-x86_64/cargo/git/db/
+            ~/.cache/release-rockylinux9-x86_64/rustup/
+            ~/.cache/release-rockylinux9-x86_64/target/
+          key: release-rockylinux9-x86_64-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            release-rockylinux9-x86_64-
+
+      - name: Build release binaries (portable GLIBC <= 2.34)
+        id: build
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_LTO: thin
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          set -euo pipefail
+          export CACHE_ROOT="${HOME}/.cache/release-rockylinux9-x86_64"
+          export OUT_DIR="${RUNNER_TEMP}/spec-ai-release-bin"
+          mkdir -p "${CACHE_ROOT}" "${OUT_DIR}"
+          ./scripts/build-linux-gnu-release.sh
+          echo "out_dir=${OUT_DIR}" >> "${GITHUB_OUTPUT}"
+
+      - name: Package artifact
+        shell: bash
+        env:
+          OUT_DIR: ${{ steps.build.outputs.out_dir }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/stage
+          cp "${OUT_DIR}/spec-ai" "${OUT_DIR}/spec-ai-otel-relay" "${OUT_DIR}/spec-ai-monitor" dist/stage/
+          tar -C dist/stage -czf "dist/spec-ai-${TAG_NAME}-${TARGET_TRIPLE}.tar.gz" \
+            spec-ai spec-ai-otel-relay spec-ai-monitor
+          rm -rf dist/stage
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-linux-x86_64
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  build-linux-aarch64:
+    name: Build Linux aarch64
+    runs-on: ubuntu-24.04-arm
+    needs: integration-tests
+    if: github.repository_owner == 'geoffsee'
+    env:
+      TAG_NAME: ${{ inputs.tag || github.ref_name }}
+      CHECKOUT_REF: ${{ inputs.commit_sha || inputs.tag || github.ref_name }}
+      MAX_GLIBC: "2.34"
+      BUILD_IMAGE: rockylinux:9
+      TARGET_TRIPLE: aarch64-unknown-linux-gnu
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+          persist-credentials: false
+
+      - name: Fetch spec-ai-cloud
+        uses: ./.github/actions/fetch-cloud
+        with:
+          token: ${{ secrets.SPEC_AI_CLOUD_TOKEN }}
+
+      - name: Cache portable Rocky Linux 9 Cargo build
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/release-rockylinux9-aarch64/cargo/bin/
+            ~/.cache/release-rockylinux9-aarch64/cargo/registry/index/
+            ~/.cache/release-rockylinux9-aarch64/cargo/registry/cache/
+            ~/.cache/release-rockylinux9-aarch64/cargo/git/db/
+            ~/.cache/release-rockylinux9-aarch64/rustup/
+            ~/.cache/release-rockylinux9-aarch64/target/
+          key: release-rockylinux9-aarch64-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            release-rockylinux9-aarch64-
+
+      - name: Build release binaries (portable GLIBC <= 2.34)
+        id: build
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_LTO: thin
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          set -euo pipefail
+          export CACHE_ROOT="${HOME}/.cache/release-rockylinux9-aarch64"
+          export OUT_DIR="${RUNNER_TEMP}/spec-ai-release-bin"
+          mkdir -p "${CACHE_ROOT}" "${OUT_DIR}"
+          ./scripts/build-linux-gnu-release.sh
+          echo "out_dir=${OUT_DIR}" >> "${GITHUB_OUTPUT}"
+
+      - name: Package artifact
+        shell: bash
+        env:
+          OUT_DIR: ${{ steps.build.outputs.out_dir }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/stage
+          cp "${OUT_DIR}/spec-ai" "${OUT_DIR}/spec-ai-otel-relay" "${OUT_DIR}/spec-ai-monitor" dist/stage/
+          tar -C dist/stage -czf "dist/spec-ai-${TAG_NAME}-${TARGET_TRIPLE}.tar.gz" \
+            spec-ai spec-ai-otel-relay spec-ai-monitor
+          rm -rf dist/stage
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-linux-aarch64
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  build-macos-aarch64:
+    name: Build macOS aarch64
+    runs-on: macos-15
+    needs: integration-tests
+    if: github.repository_owner == 'geoffsee'
+    env:
+      TAG_NAME: ${{ inputs.tag || github.ref_name }}
+      CHECKOUT_REF: ${{ inputs.commit_sha || inputs.tag || github.ref_name }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ env.CHECKOUT_REF }}
+          persist-credentials: false
+
+      - name: Fetch spec-ai-cloud
+        uses: ./.github/actions/fetch-cloud
+        with:
+          token: ${{ secrets.SPEC_AI_CLOUD_TOKEN }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry and target
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            ~/Library/Caches/ort.pyke.io/
+            target/
+          key: release-macos-aarch64-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            release-macos-aarch64-
+
+      - name: Build release binaries
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_LTO: thin
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          set -euo pipefail
+          export ORT_STRATEGY=download
+          # crates/spec-ai-cloud is a separate private submodule whose Cargo.lock
+          # depends on local workspace path crates bumped by release-please.
+          cargo build --release --manifest-path crates/spec-ai-cloud/Cargo.toml --features bundled --target-dir target
+          cargo build --locked --release -p spec-ai-otel-relay -p spec-ai-monitor
+          # The official binary must carry the cloud extension.
+          target/release/spec-ai auth --help >/dev/null
+
+      - name: Package artifact
+        run: |
+          set -euo pipefail
+          target_triple=$(rustc -vV | awk '/^host:/ { print $2 }')
+          mkdir -p dist/stage
+          cp target/release/spec-ai target/release/spec-ai-otel-relay target/release/spec-ai-monitor dist/stage/
+          tar -C dist/stage -czf "dist/spec-ai-${TAG_NAME}-${target_triple}.tar.gz" \
+            spec-ai spec-ai-otel-relay spec-ai-monitor
+          rm -rf dist/stage
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-macos-aarch64
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish-sdk:
+    name: Publish SDK
+    needs: integration-tests
+    if: github.repository_owner == 'geoffsee' && !inputs.skip_sdk
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/sdk-publish.yml
+    with:
+      tag: ${{ inputs.tag || github.ref_name }}
+      commit_sha: ${{ inputs.commit_sha }}
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs:
+      - build-linux-x86_64
+      - build-linux-aarch64
+      - build-macos-aarch64
+    if: github.repository_owner == 'geoffsee'
+    permissions:
+      contents: write
+      packages: write
+    env:
+      TAG_NAME: ${{ inputs.tag || github.ref_name }}
+      COMMIT_SHA: ${{ inputs.commit_sha }}
+      INPUT_RELEASE_ID: ${{ inputs.release_id }}
+
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Stamp matching spec-ai-ci release tag
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create \
+            -t "ghcr.io/geoffsee/spec-ai-ci:${TAG_NAME}" \
+            "ghcr.io/geoffsee/spec-ai-ci:latest"
+
+      - name: Upload assets to draft release and publish immutable release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          resolve_existing_tag_sha() {
+            local tmp_file ref_code commit_code sha
+            tmp_file=$(mktemp)
+            if ! ref_code=$(curl -sS -o "$tmp_file" -w "%{http_code}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG_NAME}"); then
+              rm -f "$tmp_file"
+              return 1
+            fi
+            if [ "$ref_code" = "404" ]; then
+              rm -f "$tmp_file"
+              return 0
+            elif [ "$ref_code" != "200" ]; then
+              echo "Error: failed to inspect tag ${TAG_NAME} (HTTP ${ref_code}):" >&2
+              cat "$tmp_file" >&2
+              rm -f "$tmp_file"
+              return 1
+            fi
+            if ! commit_code=$(curl -sS -o "$tmp_file" -w "%{http_code}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/commits/refs/tags/${TAG_NAME}"); then
+              rm -f "$tmp_file"
+              return 1
+            fi
+            if [ "$commit_code" != "200" ]; then
+              echo "Error: failed to dereference tag ${TAG_NAME} commit (HTTP ${commit_code}):" >&2
+              cat "$tmp_file" >&2
+              rm -f "$tmp_file"
+              return 1
+            fi
+            if ! sha=$(jq -er '.sha' "$tmp_file"); then
+              rm -f "$tmp_file"
+              return 1
+            fi
+            rm -f "$tmp_file"
+            printf '%s\n' "$sha"
+          }
+
+          RELEASE_ID="${INPUT_RELEASE_ID:-}"
+          if [ -z "$RELEASE_ID" ]; then
+            RELEASE_ID=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+              | jq -rs --arg tag "$TAG_NAME" '[.[][] | select(.tag_name == $tag) | .id][0] // empty')
+          fi
+          if [ -z "$RELEASE_ID" ]; then
+            if [ -n "${COMMIT_SHA:-}" ]; then
+              EXISTING_TAG_SHA=$(resolve_existing_tag_sha)
+              if [ -n "$EXISTING_TAG_SHA" ] && [ "$EXISTING_TAG_SHA" != "$COMMIT_SHA" ]; then
+                echo "Error: existing tag ${TAG_NAME} points to ${EXISTING_TAG_SHA}, conflicting with commit_sha ${COMMIT_SHA}." >&2
+                exit 1
+              fi
+            fi
+            CREATE_PAYLOAD=$(jq -n \
+              --arg tag "$TAG_NAME" \
+              --arg name "$TAG_NAME" \
+              --arg target "${COMMIT_SHA:-}" \
+              '(if $target != "" then {tag_name: $tag, name: $name, target_commitish: $target, draft: true, generate_release_notes: true}
+                else {tag_name: $tag, name: $name, draft: true, generate_release_notes: true} end)')
+            RELEASE_ID=$(printf '%s' "$CREATE_PAYLOAD" \
+              | gh api -X POST "repos/${GITHUB_REPOSITORY}/releases" --input - --jq '.id')
+            echo "Created draft release ${RELEASE_ID} for ${TAG_NAME}."
+          else
+            DRAFT_JSON=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}")
+            IS_DRAFT=$(printf '%s' "$DRAFT_JSON" | jq -r '.draft')
+            DRAFT_TAG=$(printf '%s' "$DRAFT_JSON" | jq -r '.tag_name')
+            DRAFT_TARGET=$(printf '%s' "$DRAFT_JSON" | jq -r '.target_commitish')
+            if [ "$IS_DRAFT" != "true" ]; then
+              echo "Error: release ${TAG_NAME} (id=${RELEASE_ID}) is already published; immutable releases require uploading assets while still in draft." >&2
+              exit 1
+            fi
+            if [ "$DRAFT_TAG" != "$TAG_NAME" ]; then
+              echo "Error: draft release ${RELEASE_ID} has tag_name '${DRAFT_TAG}', expected '${TAG_NAME}'." >&2
+              exit 1
+            fi
+            if [ -n "${COMMIT_SHA:-}" ]; then
+              EXISTING_TAG_SHA=$(resolve_existing_tag_sha)
+              if [ -n "$EXISTING_TAG_SHA" ]; then
+                if [ "$EXISTING_TAG_SHA" != "$COMMIT_SHA" ]; then
+                  echo "Error: existing tag ${TAG_NAME} points to ${EXISTING_TAG_SHA}, conflicting with commit_sha ${COMMIT_SHA}." >&2
+                  exit 1
+                fi
+              elif [ "$DRAFT_TARGET" != "$COMMIT_SHA" ]; then
+                echo "Aligning draft release ${RELEASE_ID} target_commitish from '${DRAFT_TARGET}' to '${COMMIT_SHA}'..."
+                gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+                  -f target_commitish="$COMMIT_SHA" >/dev/null
+              fi
+            fi
+            echo "Using draft release ${RELEASE_ID} for ${TAG_NAME}."
+          fi
+
+          shopt -s nullglob
+          FILES=(dist/*.tar.gz dist/SHA256SUMS.txt)
+          if [ "${#FILES[@]}" -lt 4 ]; then
+            echo "Expected 3 tarballs + SHA256SUMS.txt in dist/, found ${#FILES[@]} file(s)" >&2
+            exit 1
+          fi
+
+          EXISTING_ASSETS=$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets")
+          for file in "${FILES[@]}"; do
+            fname=$(basename "$file")
+            OLD_ID=$(printf '%s' "$EXISTING_ASSETS" | jq -r --arg n "$fname" '[.[] | select(.name == $n) | .id][0] // empty')
+            if [ -n "$OLD_ID" ]; then
+              echo "Removing previous draft asset ${fname} (id=${OLD_ID})..."
+              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${OLD_ID}"
+            fi
+            case "$fname" in
+              *.tar.gz) ctype="application/gzip" ;;
+              *.txt)    ctype="text/plain; charset=utf-8" ;;
+              *)        ctype="application/octet-stream" ;;
+            esac
+            echo "Uploading ${fname} to draft release ${RELEASE_ID}..."
+            UPLOAD_RESP=$(curl --fail-with-body -sS \
+              -X POST \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              -H "Content-Type: ${ctype}" \
+              --data-binary @"$file" \
+              "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?name=${fname}")
+            STATE=$(printf '%s' "$UPLOAD_RESP" | jq -r '.state')
+            if [ "$STATE" != "uploaded" ]; then
+              echo "Asset ${fname} upload state was '${STATE}', expected 'uploaded'" >&2
+              exit 1
+            fi
+          done
+
+          echo "Publishing immutable release ${TAG_NAME} (id=${RELEASE_ID})..."
+          gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+            -F draft=false \
+            -f make_latest=true >/dev/null
+          echo "Published release ${TAG_NAME}."

@@ -1,0 +1,204 @@
+name: release-please
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: write
+  pull-requests: write
+  packages: write
+
+jobs:
+  release-please:
+    name: Release Please
+    runs-on: ubuntu-latest
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      release_id: ${{ steps.release.outputs.id }}
+      sha: ${{ steps.release.outputs.sha }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+      used_pat: ${{ steps.token-mode.outputs.used_pat }}
+    steps:
+      - name: Detect release token mode
+        id: token-mode
+        env:
+          HAS_PAT: ${{ secrets.RELEASE_PLEASE_TOKEN != '' }}
+        run: echo "used_pat=${HAS_PAT}" >> "$GITHUB_OUTPUT"
+
+      - name: Create draft GitHub release
+        id: release
+        uses: googleapis/release-please-action@v4
+        with:
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          config-file: .release-please-config.json
+          manifest-file: .release-please-manifest.json
+          skip-github-pull-request: true
+
+      - name: Check for in-flight draft release
+        id: draft-check
+        if: steps.release.outputs.release_created != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          HAS_DRAFT=$(gh api "repos/${REPO}/releases?per_page=20" --jq 'any(.[]; .draft == true)')
+          echo "has_draft=${HAS_DRAFT}" >> "$GITHUB_OUTPUT"
+
+      - name: Open or update release PR
+        id: release-pr
+        if: steps.release.outputs.release_created != 'true' && steps.draft-check.outputs.has_draft != 'true'
+        uses: googleapis/release-please-action@v4
+        with:
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          config-file: .release-please-config.json
+          manifest-file: .release-please-manifest.json
+          skip-github-release: true
+
+      - name: Sync Cargo.lock on release PR
+        id: sync-lock
+        if: steps.release-pr.outputs.pr
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          PR_JSON: ${{ steps.release-pr.outputs.pr }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          PR_NUMBER=$(printf '%s' "$PR_JSON" | jq -r '.number // empty')
+          if [ -z "$PR_NUMBER" ]; then
+            echo "No release PR opened; skipping Cargo.lock sync."
+            exit 0
+          fi
+          HEAD_REF=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json headRefName -q .headRefName)
+          workdir=$(mktemp -d)
+          trap 'rm -rf "$workdir"' EXIT
+          git clone --depth 1 --branch "$HEAD_REF" \
+            "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git" "$workdir"
+          cd "$workdir"
+          cargo update --workspace
+          if git diff --quiet -- Cargo.lock; then
+            echo "Cargo.lock already in sync."
+            exit 0
+          fi
+          EXPECTED_OID=$(git rev-parse HEAD)
+          base64 < Cargo.lock | tr -d '\r\n' > "$workdir/cargolock.b64"
+          jq -n \
+            --arg repo "$REPO" \
+            --arg branch "$HEAD_REF" \
+            --arg oid "$EXPECTED_OID" \
+            --arg headline "chore: sync Cargo.lock with workspace version" \
+            --rawfile contents "$workdir/cargolock.b64" \
+            '{
+              query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid url } } }",
+              variables: {
+                input: {
+                  branch: {
+                    repositoryNameWithOwner: $repo,
+                    branchName: $branch
+                  },
+                  message: {
+                    headline: $headline
+                  },
+                  expectedHeadOid: $oid,
+                  fileChanges: {
+                    additions: [
+                      {
+                        path: "Cargo.lock",
+                        contents: $contents
+                      }
+                    ]
+                  }
+                }
+              }
+            }' > "$workdir/payload.json"
+          RESPONSE=$(gh api graphql --input "$workdir/payload.json")
+          if printf '%s' "$RESPONSE" | jq -e '.errors' >/dev/null; then
+            printf '%s\n' "$RESPONSE" >&2
+            exit 1
+          fi
+          COMMIT_OID=$(printf '%s' "$RESPONSE" | jq -er '.data.createCommitOnBranch.commit.oid')
+          echo "superseded_sha=${EXPECTED_OID}" >> "$GITHUB_OUTPUT"
+          echo "Synced Cargo.lock via signed GraphQL commit ${COMMIT_OID}."
+
+      - name: Cancel stale CI runs on superseded release commit
+        if: steps.sync-lock.outputs.superseded_sha != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SUPERSEDED_SHA: ${{ steps.sync-lock.outputs.superseded_sha }}
+        run: |
+          set -euo pipefail
+          # release-please's initial bump commit has an unsynced Cargo.lock and
+          # queues a pull_request CI run that will fail --locked (and, if approved
+          # out of order, cancel the HEAD run via the shared PR concurrency group).
+          if ! RUNS_JSON=$(gh api "repos/${REPO}/actions/runs?head_sha=${SUPERSEDED_SHA}&event=pull_request&per_page=100"); then
+            echo "Warning: failed to list pull_request runs for superseded commit ${SUPERSEDED_SHA}; continuing."
+            exit 0
+          fi
+          STALE_RUNS=$(printf '%s' "$RUNS_JSON" \
+            | jq -r '.workflow_runs[] | select(.status != "completed" or .conclusion == "action_required") | "\(.id)\t\(.status)\t\(.conclusion // "")"')
+          if [ -z "$STALE_RUNS" ]; then
+            echo "No active or approval-required pull_request runs found for superseded commit ${SUPERSEDED_SHA}."
+            exit 0
+          fi
+          while IFS=$'\t' read -r run_id status conclusion; do
+            [ -z "$run_id" ] && continue
+            if [ "$status" = "completed" ]; then
+              # Approval-required runs report status=completed, conclusion=action_required
+              # and cannot be cancelled via /cancel (HTTP 409); delete them instead.
+              echo "Deleting stale approval-required pull_request run ${run_id} (conclusion=${conclusion}) for superseded commit ${SUPERSEDED_SHA}..."
+              if ! gh api -X DELETE "repos/${REPO}/actions/runs/${run_id}" >/dev/null 2>&1; then
+                echo "Warning: could not delete approval-required run ${run_id}."
+              fi
+            else
+              echo "Cancelling stale pull_request run ${run_id} (status=${status}) for superseded commit ${SUPERSEDED_SHA}..."
+              if ! gh api -X POST "repos/${REPO}/actions/runs/${run_id}/cancel" >/dev/null 2>&1; then
+                # A run can finish normally between listing and cancellation.
+                if ! CURRENT_RUN=$(gh api "repos/${REPO}/actions/runs/${run_id}"); then
+                  echo "Warning: could not refresh run ${run_id} after cancellation failed; leaving it unchanged."
+                  continue
+                fi
+                if printf '%s' "$CURRENT_RUN" | jq -e '.status == "completed" and .conclusion == "action_required"' >/dev/null; then
+                  if ! gh api -X DELETE "repos/${REPO}/actions/runs/${run_id}" >/dev/null 2>&1; then
+                    echo "Warning: could not delete approval-required run ${run_id}."
+                  fi
+                else
+                  echo "Leaving run ${run_id} unchanged: it is not completed with conclusion=action_required."
+                fi
+              fi
+            fi
+          done <<< "$STALE_RUNS"
+
+      - name: Trigger CI on release PR
+        if: steps.release-pr.outputs.pr && steps.token-mode.outputs.used_pat != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_JSON: ${{ steps.release-pr.outputs.pr }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          PR_NUMBER=$(printf '%s' "$PR_JSON" | jq -r '.number // empty')
+          if [ -z "$PR_NUMBER" ]; then
+            echo "No release PR opened; skipping CI dispatch."
+            exit 0
+          fi
+          HEAD_REF=$(gh pr view "$PR_NUMBER" --repo "$REPO" --json headRefName -q .headRefName)
+          gh workflow run ci.yml --repo "$REPO" --ref "$HEAD_REF"
+
+  run-release:
+    name: Build & Publish Release
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    permissions:
+      contents: write
+      packages: write
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.release-please.outputs.tag_name }}
+      commit_sha: ${{ needs.release-please.outputs.sha }}
+      release_id: ${{ needs.release-please.outputs.release_id }}
+    secrets: inherit

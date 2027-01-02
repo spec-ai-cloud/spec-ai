@@ -1,0 +1,40 @@
+[package]
+name = "spec-ai-monitor"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation.workspace = true
+description = "Server-rendered Rust + Topcoat live monitor for spec-ai OpenTelemetry signals and behavior captures"
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "spec-ai-monitor"
+path = "src/main.rs"
+
+[dependencies]
+blake3.workspace = true
+anyhow.workspace = true
+dirs-next.workspace = true
+url = "2"
+spec-ai-next.workspace = true
+spec-ai-analytics = { workspace = true }
+chrono = { workspace = true }
+clap = { workspace = true, features = ["env"] }
+futures = { workspace = true }
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "trace", "metrics", "logs"] }
+prost = "0.14"
+serde = { workspace = true }
+serde_json = { workspace = true }
+spec-ai-otel = { workspace = true }
+tokio = { workspace = true, features = ["fs"] }
+topcoat = { version = "0.12", default-features = false, features = ["router", "serve", "view", "discover", "sse", "multipart"] }
+uuid = { workspace = true }
+zmq = "0.10"
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

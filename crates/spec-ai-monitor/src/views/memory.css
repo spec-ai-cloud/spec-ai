@@ -1,0 +1,14 @@
+#memory{display:grid;gap:12px;font-size:13px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+#memory .mem-row{display:flex;align-items:center;gap:6px 12px;flex-wrap:wrap;justify-content:space-between}
+#memory .mem-stats{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px}
+#memory .mem-stats div,#memory .mem-card{border:1px solid var(--border);background:var(--bg-primary);padding:10px;border-radius:9px}
+#memory .mem-stats div{display:flex;flex-direction:column;justify-content:space-between;padding:7px}
+@container (max-width:419px){#memory .mem-stats{grid-template-columns:repeat(3,minmax(0,1fr))}}
+#memory .mem-stats b{display:block;font-size:19px;color:var(--blue)}
+#memory .mem-stats div:last-child b{color:var(--green)}
+#memory small{display:block;font-size:12px;color:var(--fg-secondary)}
+#memory .mem-route{display:flex;gap:8px;align-items:center;flex-wrap:wrap;border-top:1px solid var(--border);margin-top:9px;padding-top:9px}
+#memory .mem-route small{margin-left:auto}
+#memory .mem-track{height:10px;border-radius:5px;background:var(--bg-tertiary);overflow:hidden;margin:10px 0}
+#memory .mem-track div{height:100%;background:var(--cyan)}
+#memory .mem-card>small{margin-top:8px}

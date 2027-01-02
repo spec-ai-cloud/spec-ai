@@ -1,0 +1,18 @@
+[package]
+name = "spec-ai"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Local spec-ai web dashboard with optional coding agent"
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+spec-ai-monitor.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

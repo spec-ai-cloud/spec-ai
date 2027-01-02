@@ -1,0 +1,185 @@
+[workspace]
+members = [
+    "crates/spec-ai",
+    "crates/spec-ai-next",
+    "crates/spec-ai-memory",
+    "crates/spec-ai-otel",
+    "crates/spec-ai-dev",
+    "crates/spec-ai-otel-macros",
+    "crates/spec-ai-sidecar",
+    "crates/spec-ai-otel-relay",
+    "crates/spec-ai-analytics",
+    "crates/spec-ai-monitor",
+    #    "crates/spec-ai-lldb-mcp",
+    #    "crates/spec-ai-supervisor",
+    #    "crates/spec-ai-core",
+    "crates/spec-ai-neocortex",
+    #    "crates/spec-ai-config",
+    #    "crates/spec-ai-policy",
+    #    "crates/spec-ai-api",
+    #    "crates/spec-ai-a2a",
+    #    "crates/spec-ai-acp",
+    #    "crates/spec-ai-cli",
+    #    "crates/spec-ai-plugin",
+    #    "crates/spec-ai-collective",
+    #    "crates/spec-ai-knowledge-graph",
+    #    "crates/spec-ai-graph-sync",
+    #    "crates/spec-ai-sdk",
+]
+# Private submodule with its own workspace; never part of public builds.
+exclude = ["crates/spec-ai-cloud"]
+default-members = [
+    "crates/spec-ai",
+    "crates/spec-ai-dev",
+    "crates/spec-ai-next",
+    "crates/spec-ai-otel-relay",
+    "crates/spec-ai-monitor",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+version = "2.0.0"
+license = "AGPL-3.0-only"
+repository = "https://github.com/geoffsee/spec-ai"
+documentation = "https://docs.rs/spec-ai"
+description = "A framework for building AI agents with structured outputs, policy enforcement, and execution tracking"
+keywords = ["ai", "agents", "llm", "policy", "framework"]
+categories = ["development-tools"]
+
+[workspace.lints.rust]
+unused_variables = "allow"
+unreachable_patterns = "allow"
+
+[workspace.lints.clippy]
+too_many_arguments = "allow"
+should_implement_trait = "allow"
+type_complexity = "allow"
+module_inception = "allow"
+field_reassign_with_default = "allow"
+match_like_matches_macro = "allow"
+manual_strip = "allow"
+while_let_loop = "allow"
+only_used_in_recursion = "allow"
+single_match = "allow"
+match_single_binding = "allow"
+collapsible_if = "allow"
+manual_clamp = "allow"
+manual_is_multiple_of = "allow"
+needless_bool = "allow"
+needless_bool_assign = "allow"
+bool_assert_comparison = "allow"
+if_same_then_else = "allow"
+needless_update = "allow"
+regex_creation_in_loops = "allow"
+ptr_arg = "allow"
+items_after_test_module = "allow"
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+blake3 = "1.8"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+dirs-next = "2"
+duckdb = { version = "1", default-features = false }
+futures = "0.3"
+half = "2.7"
+hf-hub = { version = "0.4", default-features = false, features = ["rustls-tls", "tokio", "ureq"] }
+safetensors = "0.8"
+hostname = "0.4"
+reqwest = { version = "0.13", default-features = false, features = ["json", "charset", "http2", "system-proxy"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3"
+thiserror = "1.0"
+tinymind = { version = "0.8.0", default-features = false, features = ["std"] }
+tokio = { version = "1", features = ["full"] }
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+walkdir = "3"
+zstd = "0.14"
+
+
+#async-stream = "0.3"
+#axum = { version = "0.8.9", default-features = true }
+#eventsource-stream = "0.2.3"
+#base64 = "0.22"
+#crossterm = "0.29"
+#dioxus-core = "0.7"
+#ratatui = "0.30"
+#unicode-width = "0.2"
+#directories = "5"
+#image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
+#ndarray = "0.16"
+#ort = { version = "=2.0.0-rc.10", features = ["download-binaries"] }
+#pdf-extract = "0.9"
+#html-escape = "0.2"
+#libduckdb-sys = "1"
+#parking_lot = "0.12"
+#rand = "0.8"
+#rcgen = "0.13"
+#regex = "1.12"
+#self_update = { version = "1.3", features = ["async", "checksums"] }
+#ring = "0.17"
+#rustls = "0.23"
+#rustls-pemfile = "2"
+#tokio-rustls = "0.26"
+#serde_yaml = "0.9"
+#spider = { version = "2.51.208", default-features = false, features = ["sync", "reqwest_rustls_tls"] }
+#similar = "2.6.0"
+#terminal_size = "0.4"
+#time = { version = "0.3", features = ["formatting"] }
+#
+#tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "io-util", "io-std", "sync", "process", "signal"] }
+#tokio-util = { version = "0.7", features = ["compat"] }
+#tower-http = { version = "0.5", features = ["cors", "trace"] }
+#vtt-rs = "0.1.3"
+#termimad = "0.30"
+#fastrand = "2"
+
+# Internal crate dependencies — resolved purely by path. The version each crate
+# advertises is inherited from `[workspace.package].version` (via
+# `version.workspace = true` in each crate's own Cargo.toml), so there is a
+# single source of truth for the workspace version. Do NOT add `version = "..."`
+# here: that would re-introduce the drift between `[workspace.package].version`
+# and these entries that `release-please` previously caused.
+spec-ai-monitor = { path = "crates/spec-ai-monitor" }
+spec-ai-memory = { path = "crates/spec-ai-memory" }
+spec-ai-next = { path = "crates/spec-ai-next" }
+spec-ai-otel = { path = "crates/spec-ai-otel" }
+spec-ai-otel-macros = { path = "crates/spec-ai-otel-macros" }
+spec-ai-sidecar = { path = "crates/spec-ai-sidecar" }
+spec-ai-analytics = { path = "crates/spec-ai-analytics" }
+
+#spec-ai-api = { path = "crates/spec-ai-api" }
+#spec-ai-a2a = { path = "crates/spec-ai-a2a" }
+#spec-ai-acp = { path = "crates/spec-ai-acp" }
+#spec-ai-config = { path = "crates/spec-ai-config" }
+#spec-ai-core = { path = "crates/spec-ai-core" }
+spec-ai-neocortex = { path = "crates/spec-ai-neocortex" }
+#spec-ai-graph-sync = { path = "crates/spec-ai-graph-sync" }
+#spec-ai-knowledge-graph = { path = "crates/spec-ai-knowledge-graph" }
+#spec-ai-plugin = { path = "crates/spec-ai-plugin" }
+#spec-ai-policy = { path = "crates/spec-ai-policy" }
+#spec-ai-tui = { path = "crates/spec-ai-tui" }
+#spec-ai-tui-bridge = { path = "crates/spec-ai-tui-bridge" }
+#spec-ai-tui-app = { path = "crates/spec-ai-tui-app" }
+#spec-ai-cli = { path = "crates/spec-ai-cli" }
+#spec-ai-supervisor = { path = "crates/spec-ai-supervisor" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.dev]
+opt-level = 0
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0

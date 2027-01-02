@@ -1,0 +1,13 @@
+[package]
+name = "spec-ai-neocortex"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Session-local temporal sequence learning for spec-ai"
+
+[dependencies]
+serde.workspace = true
+
+[lints]
+workspace = true
